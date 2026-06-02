@@ -1,0 +1,145 @@
+import machine
+import time
+from machine import Pin, ADC, PWM, I2C
+import dht
+import SSD1306
+import network
+from umqtt.simple import MQTTClient
+
+# --- CONFIGURACIÓN WI-FI ---
+WIFI_SSID = "Isabella Hernandez"             
+WIFI_PASSWORD = ""                     
+
+# --- CONFIGURACIÓN MQTT THINGSPEAK ---
+MQTT_SERVER = "mqtt3.thingspeak.com"
+MQTT_PORT = 1883
+
+# Tus credenciales MQTT de ThingSpeak
+MQTT_CLIENT_ID = "Cwg6Ih8LJRQjJwgVKxUJHis"
+MQTT_USER      = "Cwg6Ih8LJRQjJwgVKxUJHis"
+MQTT_PASSWORD  = "" 
+
+# Reemplaza el número 1234567 por el ID numérico de tu canal (Channel ID)
+MQTT_TOPIC = "channels/3396348/publish"   
+
+# --- CONFIGURACIÓN DE PINES ---
+buzzer = Pin(2, Pin.OUT)
+sensor_dht = dht.DHT22(Pin(4)) 
+
+# Configuración I2C para la pantalla OLED
+i2c_oled = I2C(sda=Pin(21), scl=Pin(22), freq=100000)
+oled = SSD1306.SSD1306_I2C(128, 64, i2c_oled)
+
+# Sensor MQ2
+mq135 = ADC(Pin(34))
+mq135.atten(ADC.ATTN_11DB) 
+
+# Actuador: LED RGB usando PWM
+pwm_r = PWM(Pin(25), freq=1000) 
+pwm_g = PWM(Pin(26), freq=1000) 
+pwm_b = PWM(Pin(27), freq=1000) 
+
+# --- UMBRALES DE ALERTA ---
+UMBRAL_HUMO_ALTO = 2800  
+UMBRAL_HUMO_MEDIO = 1500 
+
+# --- FUNCIONES ---
+def conectar_wifi():
+    """Conecta el ESP32 a la red Wi-Fi reiniciando el chip de radio"""
+    wlan = network.WLAN(network.STA_IF)
+    wlan.active(False)  
+    time.sleep(0.5)     
+    wlan.active(True)  
+    
+    if not wlan.isconnected():
+        print("Conectando a Wi-Fi...", end="")
+        oled.fill(0)
+        oled.text("Conectando WiFi...", 0, 0)
+        oled.show()
+        wlan.connect(WIFI_SSID, WIFI_PASSWORD)
+        
+        intentos = 0
+        while not wlan.isconnected() and intentos < 30:
+            time.sleep(0.5)
+            print(".", end="")
+            intentos += 1
+            
+    if wlan.isconnected():
+        print("\n¡Conectado exitosamente! IP:", wlan.ifconfig())
+    else:
+        print("\nNo se pudo conectar. Revisa si tu red es 2.4GHz o si los datos están bien escritos.")
+
+def fijar_color_rgb(r, g, b):
+    """Establece el color del LED RGB (valores de 0 a 1023)"""
+    pwm_r.duty(r)
+    pwm_g.duty(g)
+    pwm_b.duty(b)
+
+# --- EJECUCIÓN INICIAL ---
+conectar_wifi()
+
+# Inicializar y conectar cliente MQTT a ThingSpeak
+print("Conectando a ThingSpeak vía MQTT...")
+client = MQTTClient(MQTT_CLIENT_ID, MQTT_SERVER, port=MQTT_PORT, user=MQTT_USER, password=MQTT_PASSWORD)
+try:
+    client.connect()
+    print("MQTT Conectado exitosamente!")
+except Exception as e:
+    print("Error al conectar MQTT:", e)
+
+# --- BUCLE PRINCIPAL ---
+while True:
+    # 1. Leer el sensor de humo MQ2
+    valor_humo = mq135.read()
+
+    # Leer DHT22
+    try: 
+        sensor_dht.measure()
+        temp = sensor_dht.temperature()
+        hum = sensor_dht.humidity()
+    except OSError as e: 
+        temp, hum = 0, 0
+        print("Error al leer el sensor DHT22")
+
+    # 2. Lógica de alertas y control de actuadores
+    if valor_humo >= UMBRAL_HUMO_ALTO:
+        fijar_color_rgb(1023, 0, 0) # Rojo (Peligro)
+        buzzer.value(1)             # Encender alarma sonora
+        estado_alerta = "CRITICO"
+    elif valor_humo >= UMBRAL_HUMO_MEDIO:
+        fijar_color_rgb(1023, 512, 0) # Naranja/Amarillo (Advertencia)
+        buzzer.value(0)               # Apagar buzzer
+        estado_alerta = "ADVERTENCIA"
+    else:
+        fijar_color_rgb(0, 1023, 0) # Verde (Aire Limpio)
+        buzzer.value(0)             # Apagar buzzer
+        estado_alerta = "NORMAL"
+
+    # 3. Mostrar los datos en la pantalla OLED
+    oled.fill(0) 
+    oled.text("MONITOR DE AIRE", 0, 0)
+    oled.text("----------------", 0, 12)
+    oled.text(f"Humo: {valor_humo}", 0, 28)
+    oled.text(f"Estado: {estado_alerta}", 0, 44)
+    oled.show() 
+    
+    # Imprimir en la consola serial
+    print(f"Lectura MQ2: {valor_humo} | Estado: {estado_alerta} | Temperatura: {temp}°C | Humedad: {hum}%")
+    
+    # 4. Enviar datos estructurados para MQTT de ThingSpeak
+    # field1 = humo, field2 = temperatura, field3 = humedad
+    payload = f"field1={valor_humo}&field2={temp}&field3={hum}"
+    
+    try:
+        client.publish(MQTT_TOPIC, payload)
+        print("Datos publicados en ThingSpeak")
+    except Exception as e:
+        print("Error al publicar datos:", e)
+        # Intenta reconectar de forma automática si se cae la sesión MQTT
+        try:
+            client.connect()
+        except:
+            pass
+    
+    # Pausa de 5 segundos requerida por ThingSpeak
+    time.sleep(5)
